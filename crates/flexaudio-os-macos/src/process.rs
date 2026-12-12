@@ -16,6 +16,7 @@
 //! Uses the same design as [`MacSystemBackend`](crate::MacSystemBackend). Confine the `!Send` ObjC
 //! value ([`TapChain`]) to a dedicated thread; the backend itself holds only `Send` values.
 
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
@@ -27,11 +28,32 @@ use flexaudio_core::types::{Error, Event, ProcessMode, Result};
 use crate::owner::{stop_owner, OwnerShutdown};
 use flexaudio_core::{ErrorContext, Operation, ShutdownReport};
 
-use crate::common::{translate_pid_to_object, FALLBACK_FORMAT};
+use crate::common::{native_format_from_source, translate_pid_to_object, FALLBACK_FORMAT};
 use crate::probe::PublicationGate;
 use crate::system::{run_tap_thread, TapThreadConfig};
-use crate::tap::TapKind;
+use crate::tap::{probe_tap_format, TapKind};
 use crate::terminal::{StartAction, TerminalFailure};
+
+fn probe_process_kind(object: u32, mode: ProcessMode) -> Result<TapKind> {
+    if object == 0 {
+        return Err(Error::DeviceNotFound);
+    }
+    Ok(match mode {
+        ProcessMode::Include => TapKind::IncludeProcesses(vec![object]),
+        ProcessMode::Exclude => TapKind::ExcludeProcesses(vec![object]),
+    })
+}
+
+fn checked_target_pid(target_pid: u32) -> Result<i32> {
+    i32::try_from(target_pid)
+        .ok()
+        .filter(|pid| *pid > 0)
+        .ok_or_else(|| Error::InvalidArg("target_pid must be in 1..=i32::MAX".into()))
+}
+
+fn resolve_process_tap(pid: i32, mode: ProcessMode) -> Result<TapKind> {
+    probe_process_kind(translate_pid_to_object(pid)?, mode)
+}
 
 /// A [`CaptureBackend`] that captures audio for a specific PID using a process-specific Process Tap.
 ///
@@ -61,9 +83,9 @@ pub struct MacProcessBackend {
     receipt: flexaudio_core::ShutdownReceipt,
     /// Owner-thread notifications for the current capture generation.
     events: Option<mpsc::Receiver<Event>>,
-    /// Native format `(rate, channels)`. Cache the fallback because the actual format is determined
-    /// when the tap is created, following [`MacSystemBackend`].
-    native: (u32, u16),
+    /// Last format read from a short-lived tap.
+    native: Cell<(u32, u16)>,
+    seed_error: RefCell<Option<Error>>,
 }
 
 impl MacProcessBackend {
@@ -80,7 +102,8 @@ impl MacProcessBackend {
             shutdown: OwnerShutdown::default(),
             receipt: flexaudio_core::ShutdownReceipt::default(),
             events: None,
-            native: FALLBACK_FORMAT,
+            native: Cell::new(FALLBACK_FORMAT),
+            seed_error: RefCell::new(None),
         }
     }
 
@@ -103,7 +126,16 @@ impl MacProcessBackend {
 
 impl CaptureBackend for MacProcessBackend {
     fn native_format(&self) -> (u32, u16) {
-        self.native
+        native_format_from_source(
+            &self.native,
+            &self.seed_error,
+            self.handle.is_none() && self.terminal.error().is_none(),
+            || {
+                crate::version::ensure_process_tap_supported()?;
+                let pid = checked_target_pid(self.target_pid)?;
+                probe_tap_format(resolve_process_tap(pid, self.mode)?)
+            },
+        )
     }
 
     fn start(&mut self, sink: RawSink) -> Result<()> {
@@ -112,10 +144,11 @@ impl CaptureBackend for MacProcessBackend {
                 return Ok(());
             }
 
-            let target_pid = i32::try_from(self.target_pid)
-                .ok()
-                .filter(|pid| *pid > 0)
-                .ok_or_else(|| Error::InvalidArg("target_pid must be in 1..=i32::MAX".into()))?;
+            let target_pid = checked_target_pid(self.target_pid)?;
+
+            if let Some(error) = self.seed_error.borrow().as_ref() {
+                return Err(error.clone());
+            }
 
             // Version gate: Process Tap requires macOS 14.4 or later. Check the OS version before
             // creating the tap; return the typed Error::UnsupportedOsVersion instead of converting a
@@ -137,46 +170,27 @@ impl CaptureBackend for MacProcessBackend {
             let mode = self.mode;
 
             let handle = thread::Builder::new()
-            .name("flexaudio-macos-process".into())
-            .spawn(move || {
-                // PID-to-AudioObjectID conversion calls CoreAudio, so do it on the owner thread.
-                let kind = match translate_pid_to_object(target_pid) {
-                    Ok(0) => {
-                        // No audio object for the target process (silent or absent).
-                        #[allow(clippy::let_underscore_must_use, reason = "A disconnected readiness receiver means the startup caller has gone away.")]
-                        let _ = ready_tx.send(Err(Error::DeviceNotFound));
-                        return Ok(());
-                    }
-                    Ok(object_id) => match mode {
-                        // INCLUDE (default): mix down only the target PID.
-                        ProcessMode::Include => TapKind::IncludeProcesses(vec![object_id]),
-                        // EXCLUDE: all system audio except the target PID.
-                        ProcessMode::Exclude => TapKind::ExcludeProcesses(vec![object_id]),
-                    },
-                    Err(e) => {
-                        #[allow(clippy::let_underscore_must_use, reason = "A disconnected readiness receiver means the startup caller has gone away.")]
-                        let _ = ready_tx.send(Err(e));
-                        return Ok(());
-                    }
-                };
-                run_tap_thread(
-                    TapThreadConfig {
-                        kind,
-                        silence_probe,
-                        cleanup,
-                    },
-                    sink,
-                    stop_flag,
-                    publication,
-                    terminal,
-                    ready_tx,
-                    event_tx,
-                )
-            })
-            .map_err(|error| {
-                self.stop_flag.store(true, Ordering::SeqCst);
-                flexaudio_core::spawn_error("Core Audio capture owner", error)
-            })?;
+                .name("flexaudio-macos-process".into())
+                .spawn(move || {
+                    // Resolve the capture PID again on the owner thread.
+                    run_tap_thread(
+                        TapThreadConfig {
+                            kind: resolve_process_tap(target_pid, mode),
+                            silence_probe,
+                            cleanup,
+                        },
+                        sink,
+                        stop_flag,
+                        publication,
+                        terminal,
+                        ready_tx,
+                        event_tx,
+                    )
+                })
+                .map_err(|error| {
+                    self.stop_flag.store(true, Ordering::SeqCst);
+                    flexaudio_core::spawn_error("Core Audio capture owner", error)
+                })?;
 
             match ready_rx.recv() {
                 Ok(Ok(())) => {
@@ -310,6 +324,22 @@ mod tests {
     }
 
     #[test]
+    fn probe_requires_a_process_object_for_both_modes() {
+        for mode in [ProcessMode::Include, ProcessMode::Exclude] {
+            assert!(matches!(
+                probe_process_kind(0, mode),
+                Err(Error::DeviceNotFound)
+            ));
+        }
+        assert!(
+            matches!(probe_process_kind(42, ProcessMode::Include), Ok(TapKind::IncludeProcesses(ids)) if ids == vec![42])
+        );
+        assert!(
+            matches!(probe_process_kind(42, ProcessMode::Exclude), Ok(TapKind::ExcludeProcesses(ids)) if ids == vec![42])
+        );
+    }
+
+    #[test]
     fn silence_probe_defaults_on_and_can_be_disabled() {
         assert!(MacProcessBackend::new(1234, ProcessMode::Include).silence_probe);
         assert!(
@@ -320,6 +350,15 @@ mod tests {
     }
 
     use flexaudio_core::raw_ring;
+
+    #[test]
+    fn start_returns_retained_probe_error_without_hardware() {
+        let mut backend = MacProcessBackend::new(1234, ProcessMode::Include);
+        let error = Error::Backend("probe failed".into());
+        backend.seed_error.replace(Some(error.clone()));
+        let (producer, _consumer) = raw_ring(16);
+        assert_eq!(backend.start(RawSink::new(producer, 48_000, 2)), Err(error));
+    }
 
     #[test]
     fn repeated_start_returns_terminal_cause_before_running_noop_and_after_stop() {

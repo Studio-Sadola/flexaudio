@@ -36,6 +36,7 @@
 //! thread. [`MacSystemBackend`] stores only `Send` values (stop flag, [`JoinHandle`], and
 //! cached format), following the same design as Windows.
 
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
@@ -49,10 +50,10 @@ use crate::capture_health::SilenceDetector;
 use crate::owner::{stop_owner, OwnerShutdown};
 use flexaudio_core::{ErrorContext, Operation, ShutdownReport};
 
-use crate::common::{translate_pid_to_object, FALLBACK_FORMAT};
+use crate::common::{native_format_from_source, translate_pid_to_object, FALLBACK_FORMAT};
 use crate::native_probe::NativeProbe;
 use crate::probe::{GenerationProbe, ProbeControl, ProbeDecision, PublicationGate, PROBE_TIMEOUT};
-use crate::tap::{build_tap_chain, TapChain, TapKind};
+use crate::tap::{build_tap_chain, probe_tap_format, TapChain, TapKind};
 use crate::terminal::{StartAction, TerminalFailure};
 
 /// Choose the system tap from the resolved exclusion snapshot and optional device UID.
@@ -64,6 +65,31 @@ fn system_tap_kind(excluded_objects: Vec<u32>, device_uid: Option<String>) -> Ta
         },
         None => TapKind::ExcludeProcesses(excluded_objects),
     }
+}
+
+fn resolve_system_tap(
+    exclude_self: bool,
+    exclude_pids: &[u32],
+    device_id: Option<&str>,
+) -> Result<TapKind> {
+    let mut ids = Vec::new();
+    let own_pid = std::process::id();
+    for pid in exclude_pids
+        .iter()
+        .copied()
+        .chain(exclude_self.then_some(own_pid))
+    {
+        let macos_pid = checked_exclusion_pid(pid)?;
+        if let Some(id) =
+            resolve_exclusion(translate_pid_to_object(macos_pid), pid == own_pid, || {
+                probe_process_exists(macos_pid)
+            })?
+        {
+            ids.push(id);
+        }
+    }
+    let uid = crate::devices::resolve_output_device_uid(device_id)?;
+    Ok(system_tap_kind(ids, uid))
 }
 
 fn checked_exclusion_pid(pid: u32) -> Result<i32> {
@@ -151,9 +177,9 @@ pub struct MacSystemBackend {
     receipt: flexaudio_core::ShutdownReceipt,
     /// Owner-thread notifications for the current capture generation.
     events: Option<mpsc::Receiver<Event>>,
-    /// Native format `(rate, channels)`. The actual values are determined after tap creation
-    /// through `start`, but `native_format` returns the cached fallback beforehand.
-    native: (u32, u16),
+    /// Output stream seed or last validated tap format.
+    native: Cell<(u32, u16)>,
+    seed_error: RefCell<Option<Error>>,
 }
 
 impl MacSystemBackend {
@@ -166,12 +192,16 @@ impl MacSystemBackend {
     /// UID at `start`, returning [`Error::DeviceNotFound`] if missing). `None` selects the
     /// default output. Process exclusions also apply when a device is selected.
     ///
-    /// Cache fallback native format `(48000, 2)`. The actual format comes from the tap's ASBD
-    /// when the tap is created at `start`, but `native_format` must return a value at
-    /// construction time, so use a fallback that does not require a tap. Startup verifies
-    /// the tap's full native description against the sink and rejects mismatches with
-    /// `NativeFormatChanged` before delivering samples.
+    /// The format is probed when the facade requests it before constructing a sink.
     pub fn new(exclude_self: bool, device_id: Option<String>) -> Self {
+        // The output stream ASBD only seeds the cache. A validated tap can run at a
+        // different rate and takes precedence before the facade builds each sink.
+        let native = Cell::new(FALLBACK_FORMAT);
+        let seed_error = RefCell::new(None);
+        native_format_from_source(&native, &seed_error, true, || {
+            crate::version::ensure_process_tap_supported()?;
+            crate::devices::selected_output_format(device_id.as_deref())
+        });
         Self {
             exclude_self,
             exclude_pids: Vec::new(),
@@ -184,7 +214,8 @@ impl MacSystemBackend {
             shutdown: OwnerShutdown::default(),
             receipt: flexaudio_core::ShutdownReceipt::default(),
             events: None,
-            native: FALLBACK_FORMAT,
+            native,
+            seed_error,
         }
     }
 
@@ -205,8 +236,8 @@ impl MacSystemBackend {
     /// translation error. A translation failure for the host pid always fails
     /// readiness, because capturing without excluding it could echo our own output.
     ///
-    /// The resolution happens once, when the capture starts: a helper that has
-    /// not yet rendered audio may have no Core Audio process object, causing start
+    /// Both the format probe and capture resolve the exclusion set. A helper
+    /// that has yet to render audio may have no Core Audio process object, causing start
     /// to fail. Open the capture while the app is already playing, or
     /// reopen it when a new helper appears.
     pub fn with_exclude_pids(mut self, pids: Vec<u32>) -> Self {
@@ -223,13 +254,29 @@ impl Default for MacSystemBackend {
 
 impl CaptureBackend for MacSystemBackend {
     fn native_format(&self) -> (u32, u16) {
-        self.native
+        native_format_from_source(
+            &self.native,
+            &self.seed_error,
+            self.handle.is_none() && self.terminal.error().is_none(),
+            || {
+                crate::version::ensure_process_tap_supported()?;
+                probe_tap_format(resolve_system_tap(
+                    self.exclude_self,
+                    &self.exclude_pids,
+                    self.device_id.as_deref(),
+                )?)
+            },
+        )
     }
 
     fn start(&mut self, sink: RawSink) -> Result<()> {
         let result = (|| {
             if self.terminal.check_start(self.handle.is_some())? == StartAction::AlreadyRunning {
                 return Ok(());
+            }
+
+            if let Some(error) = self.seed_error.borrow().as_ref() {
+                return Err(error.clone());
             }
 
             // Version gate: Process Tap requires macOS 14.4 or later. Check the OS version before
@@ -248,74 +295,36 @@ impl CaptureBackend for MacSystemBackend {
             let cleanup = self.shutdown.cleanup.clone();
             let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
             let (event_tx, event_rx) = mpsc::channel();
-            // Effective exclusion set: `exclude_pids union {self if exclude_self}`. Built here
-            // and moved into the closure (PID->object translation happens on that thread).
-            let mut excluded: Vec<u32> = self.exclude_pids.clone();
-            if self.exclude_self {
-                excluded.push(std::process::id());
-            }
+            let exclude_self = self.exclude_self;
+            let exclude_pids = self.exclude_pids.clone();
             // Move device_id (String) into the closure for owner-thread UID resolution.
             let device_id = self.device_id.clone();
 
             let handle = thread::Builder::new()
-            .name("flexaudio-macos-system".into())
-            .spawn(move || {
-                // Resolve PIDs through Core Audio on the owning thread, as in process.rs.
-                // Missing audio objects and translation errors require confirmed process
-                // exit before an exclusion may be omitted. Resolve exclusions before device access.
-                let mut ids = Vec::with_capacity(excluded.len());
-                let own_pid = std::process::id();
-                for pid in excluded {
-                    let macos_pid = match checked_exclusion_pid(pid) {
-                        Ok(pid) => pid,
-                        Err(e) => {
-                            #[allow(clippy::let_underscore_must_use, reason = "A disconnected readiness receiver means the startup caller has gone away.")]
-                            let _ = ready_tx.send(Err(e));
-                            return Ok(());
-                        }
-                    };
-                    match resolve_exclusion(
-                        translate_pid_to_object(macos_pid),
-                        pid == own_pid,
-                        || probe_process_exists(macos_pid),
-                    ) {
-                        Ok(None) => {}
-                        Ok(Some(object_id)) => ids.push(object_id),
-                        Err(e) => {
-                            #[allow(clippy::let_underscore_must_use, reason = "A disconnected readiness receiver means the startup caller has gone away.")]
-                            let _ = ready_tx.send(Err(e));
-                            return Ok(());
-                        }
-                    }
-                }
-                let device_uid =
-                    match crate::devices::resolve_output_device_uid(device_id.as_deref()) {
-                        Ok(uid) => uid,
-                        Err(error) => {
-                            #[allow(clippy::let_underscore_must_use, reason = "A disconnected readiness receiver means the startup caller has gone away.")]
-                            let _ = ready_tx.send(Err(error));
-                            return Ok(());
-                        }
-                    };
-                let kind = system_tap_kind(ids, device_uid);
-                run_tap_thread(
-                    TapThreadConfig {
-                        kind,
-                        silence_probe,
-                        cleanup,
-                    },
-                    sink,
-                    stop_flag,
-                    publication,
-                    terminal,
-                    ready_tx,
-                    event_tx,
-                )
-            })
-            .map_err(|error| {
-                self.stop_flag.store(true, Ordering::SeqCst);
-                flexaudio_core::spawn_error("Core Audio capture owner", error)
-            })?;
+                .name("flexaudio-macos-system".into())
+                .spawn(move || {
+                    run_tap_thread(
+                        TapThreadConfig {
+                            kind: resolve_system_tap(
+                                exclude_self,
+                                &exclude_pids,
+                                device_id.as_deref(),
+                            ),
+                            silence_probe,
+                            cleanup,
+                        },
+                        sink,
+                        stop_flag,
+                        publication,
+                        terminal,
+                        ready_tx,
+                        event_tx,
+                    )
+                })
+                .map_err(|error| {
+                    self.stop_flag.store(true, Ordering::SeqCst);
+                    flexaudio_core::spawn_error("Core Audio capture owner", error)
+                })?;
 
             match ready_rx.recv() {
                 Ok(Ok(())) => {
@@ -412,7 +421,7 @@ impl Drop for MacSystemBackend {
 /// Capture selection and diagnostic policy for the tap owner thread.
 pub(crate) struct TapThreadConfig {
     /// Process inclusion/exclusion and optional output device for the tap chain.
-    pub kind: TapKind,
+    pub kind: Result<TapKind>,
     /// Enable the bounded diagnostic probe when an active source produces silence.
     pub silence_probe: bool,
     /// Retained by the backend until owner join and all native drops complete.
@@ -434,7 +443,11 @@ pub(crate) fn run_tap_thread(
     ready_tx: mpsc::Sender<Result<()>>,
     event_tx: mpsc::Sender<Event>,
 ) -> Result<()> {
-    let kind = config.kind;
+    let reject = |error: Error| ready_tx.send(Err(error.clone())).map_err(|_| error);
+    let kind = match config.kind {
+        Ok(kind) => kind,
+        Err(error) => return reject(error),
+    };
     let cleanup = config.cleanup;
     let activity = ActivityQuery::new(&kind);
     // CATapDescription / aggregate display name (private, so collisions are harmless; debug only).
@@ -446,14 +459,7 @@ pub(crate) fn run_tap_thread(
     // SAFETY: build_tap_chain calls CoreAudio. Move sink into the block.
     let mut chain: TapChain = match unsafe { build_tap_chain(kind, label, sink, cleanup.clone()) } {
         Ok(c) => c,
-        Err(e) => {
-            #[allow(
-                clippy::let_underscore_must_use,
-                reason = "Startup cleanup is retained independently when the readiness receiver disconnects."
-            )]
-            let _ = ready_tx.send(Err(e));
-            return Ok(());
-        }
+        Err(error) => return reject(error),
     };
 
     if ready_tx.send(Ok(())).is_err() {
@@ -626,6 +632,15 @@ mod tests {
             matches!(backend.poll_event(), Some(Event::ShutdownError { error }) if matches!(error, Error::Context { context, .. } if context.operation() == Operation::Stop))
         );
         assert!(backend.poll_event().is_none());
+    }
+
+    #[test]
+    fn start_returns_retained_probe_error_without_hardware() {
+        let mut backend = MacSystemBackend::new(false, None);
+        let error = Error::Backend("probe failed".into());
+        backend.seed_error.replace(Some(error.clone()));
+        let (producer, _consumer) = raw_ring(16);
+        assert_eq!(backend.start(RawSink::new(producer, 48_000, 2)), Err(error));
     }
 
     #[test]

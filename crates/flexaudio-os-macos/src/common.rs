@@ -33,6 +33,30 @@ pub(crate) const NO_ERR: i32 = 0;
 /// Fallback `(48000, 2)` when format retrieval fails.
 pub(crate) const FALLBACK_FORMAT: (u32, u16) = (48_000, 2);
 
+/// Refresh a stopped backend while retaining failures for start.
+pub(crate) fn native_format_from_source(
+    cached: &std::cell::Cell<(u32, u16)>,
+    failure: &std::cell::RefCell<Option<Error>>,
+    refresh: bool,
+    source: impl FnOnce() -> flexaudio_core::types::Result<(u32, u16)>,
+) -> (u32, u16) {
+    if refresh {
+        match source() {
+            Ok(format) => {
+                cached.set(format);
+                failure.replace(None);
+            }
+            Err(Error::UnsupportedOsVersion) => {
+                failure.replace(None);
+            }
+            Err(error) => {
+                failure.replace(Some(error));
+            }
+        }
+    }
+    cached.get()
+}
+
 /// Monotonic clock (ns). The downstream `ClockNormalizer` establishes the initial origin, so a
 /// monotonic approximation of the arrival time is sufficient here.
 pub(crate) fn now_ns() -> i64 {
@@ -210,10 +234,18 @@ pub(crate) fn translate_pid_to_object(pid: i32) -> Result<AudioObjectID, Error> 
 /// convert it to a typed error with [`map_os_status`] (device enumeration treats it as empty;
 /// process enumeration returns a typed error).
 pub(crate) fn read_system_object_list(selector: u32) -> Result<Vec<AudioObjectID>, i32> {
+    let system = AudioObjectID::try_from(kAudioObjectSystemObject).expect("positive system ID");
+    read_object_list(system, global_address(selector))
+}
+
+pub(crate) fn read_object_list(
+    object: AudioObjectID,
+    address: AudioObjectPropertyAddress,
+) -> Result<Vec<AudioObjectID>, i32> {
     const MAX_ATTEMPTS: u32 = 4;
     let mut last_status = NO_ERR;
     for _ in 0..MAX_ATTEMPTS {
-        match read_system_object_list_once(selector) {
+        match read_object_list_once(object, &address) {
             Ok(ids) => return Ok(ids),
             Err(status) if status == kAudioHardwareBadPropertySizeError => {
                 last_status = status;
@@ -224,14 +256,16 @@ pub(crate) fn read_system_object_list(selector: u32) -> Result<Vec<AudioObjectID
     Err(last_status)
 }
 
-fn read_system_object_list_once(selector: u32) -> Result<Vec<AudioObjectID>, i32> {
-    let address = global_address(selector);
+fn read_object_list_once(
+    object: AudioObjectID,
+    address: &AudioObjectPropertyAddress,
+) -> Result<Vec<AudioObjectID>, i32> {
     let mut size: u32 = 0;
     // SAFETY: `address`/`size` are valid locals. No qualifier is needed (null/0).
     let status = unsafe {
         AudioObjectGetPropertyDataSize(
-            kAudioObjectSystemObject as AudioObjectID,
-            NonNull::from(&address),
+            object,
+            NonNull::from(address),
             0,
             core::ptr::null(),
             NonNull::from(&mut size),
@@ -241,17 +275,20 @@ fn read_system_object_list_once(selector: u32) -> Result<Vec<AudioObjectID>, i32
         return Err(status);
     }
     let elem = core::mem::size_of::<AudioObjectID>();
+    if size as usize % elem != 0 {
+        return Err(kAudioHardwareBadPropertySizeError);
+    }
     let count = size as usize / elem;
     if count == 0 {
         return Ok(Vec::new());
     }
     let mut ids: Vec<AudioObjectID> = vec![0; count];
-    let mut data_size = (count * elem) as u32;
+    let mut data_size = size;
     // SAFETY: `ids` has space for `count` elements. `data_size` is element count * element size.
     let status = unsafe {
         AudioObjectGetPropertyData(
-            kAudioObjectSystemObject as AudioObjectID,
-            NonNull::from(&address),
+            object,
+            NonNull::from(address),
             0,
             core::ptr::null(),
             NonNull::from(&mut data_size),
@@ -261,16 +298,21 @@ fn read_system_object_list_once(selector: u32) -> Result<Vec<AudioObjectID>, i32
     if status != NO_ERR {
         return Err(status);
     }
+    if data_size > size || data_size as usize % elem != 0 {
+        return Err(kAudioHardwareBadPropertySizeError);
+    }
     // Truncate to the number of elements actually written (the list may shrink between calls).
     ids.truncate(data_size as usize / elem);
     Ok(ids)
 }
 
-/// Read the tap's `kAudioTapPropertyFormat` (ASBD).
-///
-/// Fail closed if the property is unreadable or has an unexpected size.
-fn read_tap_asbd(tap_id: AudioObjectID) -> Result<AudioStreamBasicDescription, Error> {
-    let address = global_address(kAudioTapPropertyFormat);
+/// Read a tap or stream ASBD, rejecting incomplete descriptions.
+pub(crate) fn read_asbd(
+    object: AudioObjectID,
+    selector: u32,
+    call: &'static str,
+) -> Result<AudioStreamBasicDescription, Error> {
+    let address = global_address(selector);
     // ASBD has no Default, so zero-initialize it and let the OS fill it in.
     // SAFETY: AudioStreamBasicDescription is a `#[repr(C)]` POD with only numeric fields, so zero
     // initialization is valid.
@@ -280,7 +322,7 @@ fn read_tap_asbd(tap_id: AudioObjectID) -> Result<AudioStreamBasicDescription, E
     // SAFETY: `address`/`size`/`asbd` are valid locals. No qualifier is needed (null/0).
     let status = unsafe {
         AudioObjectGetPropertyData(
-            tap_id,
+            object,
             NonNull::from(&address),
             0,
             core::ptr::null(),
@@ -291,10 +333,7 @@ fn read_tap_asbd(tap_id: AudioObjectID) -> Result<AudioStreamBasicDescription, E
         )
     };
     if status != NO_ERR {
-        return Err(map_os_status(
-            "AudioObjectGetPropertyData(TapFormat)",
-            status,
-        ));
+        return Err(map_os_status(call, status));
     }
     if size as usize != core::mem::size_of::<AudioStreamBasicDescription>() {
         return Err(Error::UnsupportedFormat(
@@ -306,10 +345,14 @@ fn read_tap_asbd(tap_id: AudioObjectID) -> Result<AudioStreamBasicDescription, E
 
 /// Read and validate the complete native f32 description before registering an IOProc.
 pub(crate) fn tap_native_format(tap_id: AudioObjectID) -> Result<(u32, u16), Error> {
-    validate_tap_asbd(&read_tap_asbd(tap_id)?)
+    validate_tap_asbd(&read_asbd(
+        tap_id,
+        kAudioTapPropertyFormat,
+        "AudioObjectGetPropertyData(TapFormat)",
+    )?)
 }
 
-fn validate_tap_asbd(asbd: &AudioStreamBasicDescription) -> Result<(u32, u16), Error> {
+pub(crate) fn asbd_dimensions(asbd: &AudioStreamBasicDescription) -> Result<(u32, u16), Error> {
     if !asbd.mSampleRate.is_finite() || asbd.mSampleRate <= 0.0 || asbd.mChannelsPerFrame == 0 {
         return Err(Error::InvalidArg(
             "native rate and channels must be positive".into(),
@@ -325,6 +368,11 @@ fn validate_tap_asbd(asbd: &AudioStreamBasicDescription) -> Result<(u32, u16), E
     }
     let channels = u16::try_from(asbd.mChannelsPerFrame)
         .map_err(|_| Error::UnsupportedFormat("native channel count is unsupported".into()))?;
+    Ok((asbd.mSampleRate as u32, channels))
+}
+
+fn validate_tap_asbd(asbd: &AudioStreamBasicDescription) -> Result<(u32, u16), Error> {
+    let (rate, channels) = asbd_dimensions(asbd)?;
     let frame_bytes = if asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved != 0 {
         4
     } else {
@@ -342,7 +390,7 @@ fn validate_tap_asbd(asbd: &AudioStreamBasicDescription) -> Result<(u32, u16), E
             "native input must contain complete native-endian f32 PCM frames".into(),
         ));
     }
-    Ok((asbd.mSampleRate as u32, channels))
+    Ok((rate, channels))
 }
 
 #[cfg(test)]
@@ -394,6 +442,22 @@ mod tests {
     }
 
     #[test]
+    fn validated_tap_rate_overrides_output_stream_seed() {
+        use std::cell::{Cell, RefCell};
+
+        let mut stream = stereo_asbd();
+        stream.mSampleRate = 44_100.0;
+        let cache = Cell::new(asbd_dimensions(&stream).unwrap());
+        let failure = RefCell::new(None);
+        assert_eq!(cache.get(), (44_100, 2));
+        let probe = || validate_tap_asbd(&stereo_asbd());
+        let format = native_format_from_source(&cache, &failure, true, probe);
+        assert_eq!(format, (48_000, 2));
+        assert_eq!(cache.get(), (48_000, 2));
+        assert_eq!(*failure.borrow(), None);
+    }
+
+    #[test]
     fn native_description_accepts_complete_f32_and_rejects_unknown_layouts() {
         let mut asbd = stereo_asbd();
         assert_eq!(validate_tap_asbd(&asbd), Ok((48_000, 2)));
@@ -441,5 +505,62 @@ mod repro_tests {
         );
         assert!(!error.to_string().contains("AudioDeviceStart"));
         assert!(error.to_string().contains("560227702"));
+    }
+}
+
+#[cfg(test)]
+mod format_cache_tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+
+    #[test]
+    fn backends_remain_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<crate::MacSystemBackend>();
+        assert_send::<crate::MacProcessBackend>();
+    }
+
+    #[test]
+    fn stopped_success_updates_cache_and_clears_failure() {
+        let cache = Cell::new(FALLBACK_FORMAT);
+        let error = RefCell::new(Some(Error::DeviceNotFound));
+        assert_eq!(
+            native_format_from_source(&cache, &error, true, || Ok((44_100, 1))),
+            (44_100, 1)
+        );
+        assert_eq!(*error.borrow(), None);
+    }
+
+    #[test]
+    fn stopped_failure_retains_cache_and_error() {
+        let cache = Cell::new((44_100, 2));
+        let error = RefCell::new(None);
+        let cause = Error::Backend("probe failed".into());
+        assert_eq!(
+            native_format_from_source(&cache, &error, true, || Err(cause.clone())),
+            (44_100, 2)
+        );
+        assert_eq!(*error.borrow(), Some(cause));
+    }
+
+    #[test]
+    fn running_does_not_probe() {
+        let cache = Cell::new(FALLBACK_FORMAT);
+        let error = RefCell::new(None);
+        assert_eq!(
+            native_format_from_source(&cache, &error, false, || panic!("must not probe")),
+            FALLBACK_FORMAT
+        );
+    }
+
+    #[test]
+    fn unsupported_version_does_not_retain_probe_error() {
+        let cache = Cell::new(FALLBACK_FORMAT);
+        let error = RefCell::new(Some(Error::DeviceNotFound));
+        assert_eq!(
+            native_format_from_source(&cache, &error, true, || Err(Error::UnsupportedOsVersion)),
+            FALLBACK_FORMAT
+        );
+        assert_eq!(*error.borrow(), None);
     }
 }
