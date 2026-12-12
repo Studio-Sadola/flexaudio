@@ -194,14 +194,12 @@ impl MacSystemBackend {
     ///
     /// The format is probed when the facade requests it before constructing a sink.
     pub fn new(exclude_self: bool, device_id: Option<String>) -> Self {
-        // The output stream ASBD only seeds the cache. A validated tap can run at a
-        // different rate and takes precedence before the facade builds each sink.
-        let native = Cell::new(FALLBACK_FORMAT);
-        let seed_error = RefCell::new(None);
-        native_format_from_source(&native, &seed_error, true, || {
-            crate::version::ensure_process_tap_supported()?;
-            crate::devices::selected_output_format(device_id.as_deref())
-        });
+        // The output stream ASBD is only a hint. Keep the fallback if it is unavailable.
+        // The validated tap format takes precedence before sink creation, and only
+        // a failed tap probe should defer an error to start().
+        let native = crate::version::ensure_process_tap_supported()
+            .and_then(|()| crate::devices::selected_output_format(device_id.as_deref()))
+            .unwrap_or(FALLBACK_FORMAT);
         Self {
             exclude_self,
             exclude_pids: Vec::new(),
@@ -214,8 +212,8 @@ impl MacSystemBackend {
             shutdown: OwnerShutdown::default(),
             receipt: flexaudio_core::ShutdownReceipt::default(),
             events: None,
-            native,
-            seed_error,
+            native: Cell::new(native),
+            seed_error: RefCell::new(None),
         }
     }
 
@@ -568,6 +566,7 @@ pub(crate) fn run_tap_thread(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::devices::UNKNOWN_OUTPUT_ID;
 
     #[test]
     fn implicit_drop_reports_new_failures_and_checked_stop_suppresses_duplicates() {
@@ -632,6 +631,23 @@ mod tests {
             matches!(backend.poll_event(), Some(Event::ShutdownError { error }) if matches!(error, Error::Context { context, .. } if context.operation() == Operation::Stop))
         );
         assert!(backend.poll_event().is_none());
+    }
+
+    #[test]
+    fn failed_output_seed_does_not_mask_invalid_exclusion_on_direct_start() {
+        let mut backend =
+            MacSystemBackend::new(false, Some(UNKNOWN_OUTPUT_ID.into())).with_exclude_pids(vec![0]);
+        assert_eq!(backend.native.get(), FALLBACK_FORMAT);
+        assert_eq!(*backend.seed_error.borrow(), None);
+
+        // Skip native_format() so the constructor is the only source of a cached error.
+        let (producer, _consumer) = raw_ring(16);
+        let (rate, channels) = FALLBACK_FORMAT;
+        let result = backend.start(RawSink::new(producer, rate, channels));
+        match crate::version::ensure_process_tap_supported() {
+            Ok(()) => assert!(matches!(result, Err(Error::InvalidArg(_))), "{result:?}"),
+            Err(error) => assert_eq!(result, Err(error)),
+        }
     }
 
     #[test]
@@ -878,8 +894,7 @@ mod tests {
     /// version gate returns `UnsupportedOsVersion` first, which is also acceptable).
     #[test]
     fn new_with_unknown_device_id_returns_device_not_found() {
-        let mut backend =
-            MacSystemBackend::new(false, Some("flexaudio-no-such-output-device-xyzzy".into()));
+        let mut backend = MacSystemBackend::new(false, Some(UNKNOWN_OUTPUT_ID.into()));
         let (rate, channels) = backend.native_format();
         let cap = (rate as usize * channels as usize).max(1);
         let (prod, _cons) = raw_ring(cap);

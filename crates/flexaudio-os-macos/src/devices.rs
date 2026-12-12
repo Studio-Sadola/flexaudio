@@ -431,6 +431,9 @@ pub(crate) fn resolve_output_device_uid(requested_id: Option<&str>) -> Result<Op
 }
 
 #[cfg(test)]
+pub(crate) const UNKNOWN_OUTPUT_ID: &str = "flexaudio-no-such-output-device-xyzzy";
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -497,11 +500,19 @@ mod tests {
         );
     }
 
+    #[test]
+    fn selected_output_format_rejects_unknown_device() {
+        assert_eq!(
+            selected_output_format(Some(UNKNOWN_OUTPUT_ID)),
+            Err(Error::DeviceNotFound)
+        );
+    }
+
     /// Resolving a nonexistent inventory ID returns DeviceNotFound.
     #[test]
     fn unknown_output_device_is_not_found() {
         assert!(matches!(
-            resolve_output_device_uid(Some("flexaudio-no-such-output-device-xyzzy")),
+            resolve_output_device_uid(Some(UNKNOWN_OUTPUT_ID)),
             Err(Error::DeviceNotFound)
         ));
     }

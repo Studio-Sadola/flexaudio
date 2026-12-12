@@ -156,8 +156,11 @@ impl Stream {
         self.inner.gain()
     }
 
-    /// Return the source's native format `(sample_rate, channels)` (actual input before the first
-    /// resampling stage). After a source switch, this reflects the new source.
+    /// Return the cached input format `(sample_rate, channels)` before resampling.
+    ///
+    /// The stream reads the format at open and refreshes it on start, watchdog
+    /// recovery and source switches. On macOS, system and process loopback
+    /// backends use a short-lived tap to read the format while stopped.
     fn native_format(&self) -> (u32, u16) {
         self.inner.native_format()
     }
